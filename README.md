@@ -19,6 +19,15 @@ Observe, monitor, and control local AI agents running on your machine.
   Downloads"></a>
 </p>
 
+<p align="center">
+  <a href="https://www.producthunt.com/products/riva-labs?utm_source=badge-featured&utm_medium=badge&utm_campaign=badge-riva-labs">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1337651&theme=dark">
+      <img src="https://api.producthunt.com/widgets/embed-image/v1/featured.svg?post_id=1337651&theme=light" alt="Riva Labs - The Command Center for Your AI Agents | Product Hunt" width="250" height="54">
+    </picture>
+  </a>
+</p>
+
 Riva is a **local-first observability and control plane for AI agents**.
 It helps you understand what agents are running on your machine, what they are doing, and how they are behaving in real time.
 

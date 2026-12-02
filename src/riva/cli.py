@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import click
 from rich.console import Console
@@ -20,6 +20,9 @@ from riva.tui.components import (
     build_usage_card,
     build_usage_table,
 )
+
+if TYPE_CHECKING:
+    from riva.core.sessions import SessionSummary
 
 
 def _get_version() -> str:
@@ -61,6 +64,18 @@ Replay and inspect past agent sessions stored in JSONL logs.
 - `--agent NAME` — filter by agent
 - `--limit N` — max sessions (default 20)
 - `--json` — machine-readable output
+
+### riva sessions
+List Claude Code sessions grouped by project: status, intent, last activity, turns, files written, open loops.
+- `--project NAME` — filter by project
+- `--since AGE` — only sessions active within e.g. `12h`, `2d`
+- `--status live|idle|done|stale` — filter by (heuristic) status
+- `--json` — machine-readable output
+- `riva sessions show IDENT` — print the handoff brief for one session
+
+### riva handoff [IDENT]
+Print a deterministic Markdown brief for a session: goal, decisions, files changed, open loops, where it stopped.
+Without IDENT it picks the most recent session that is not done. Writes only with `--out`, `--clipboard`, `--inject`.
 
 ### riva skills list
 List all known skills (slash commands / workflows) with forensic stats.
@@ -118,6 +133,9 @@ riva scan --json
 
 # How many tokens has Claude Code used?
 riva stats --json --agent claude
+
+# What was the last unfinished session doing, and what is left?
+riva handoff --latest
 
 # What skills does this workspace define?
 riva skills list --json
@@ -1575,22 +1593,40 @@ def workspace_inject(agent_name: str | None, dry_run: bool) -> None:
 
 @workspace.command(name="eject")
 def workspace_eject() -> None:
-    """Remove riva-injected content from agent config files."""
-    from riva.core.rules import remove_injected_rules
+    """Remove riva-injected content from agent config files.
+
+    Strips both the rules block (from ``riva workspace inject``) and the
+    handoff brief block (from ``riva handoff --inject``).  The handoff block is
+    also removed from CLAUDE.md in the current directory when there is no
+    .riva/ workspace.
+    """
+    from riva.core.rules import remove_injected_handoff, remove_injected_rules
     from riva.core.workspace import find_workspace
 
     console = Console()
     riva_dir = find_workspace()
-    if not riva_dir:
-        console.print("\n[dim]No .riva/ workspace found.[/dim]\n")
-        return
 
-    modified = remove_injected_rules(riva_dir.parent)
-    if modified:
-        for f in modified:
-            console.print(f"  [yellow]Cleaned[/yellow] → {f}")
+    # A handoff can be injected into a project that has no .riva/ workspace,
+    # so the brief is looked for in the current directory as well.
+    handoff_dirs = [Path.cwd()]
+    if riva_dir and riva_dir.parent.resolve() != Path.cwd().resolve():
+        handoff_dirs.insert(0, riva_dir.parent)
+
+    removed: dict[Path, list[str]] = {}
+    for directory in handoff_dirs:
+        for f in remove_injected_handoff(directory):
+            removed.setdefault(f, []).append("handoff brief")
+    if riva_dir:
+        for f in remove_injected_rules(riva_dir.parent):
+            removed.setdefault(f, []).append("rules")
+
+    if removed:
+        for f, blocks in removed.items():
+            console.print(f"  [yellow]Cleaned[/yellow] → {f} [dim]({', '.join(blocks)})[/dim]")
+    elif not riva_dir:
+        console.print("\n[dim]No .riva/ workspace found, and no handoff brief in ./CLAUDE.md.[/dim]")
     else:
-        console.print("\n[dim]No riva-injected content found.[/dim]")
+        console.print("\n[dim]No riva-injected content found (rules or handoff brief).[/dim]")
     console.print()
 
 
@@ -2106,6 +2142,413 @@ def _attach_usage_stats(instances: list, registry) -> None:
                 inst.usage_stats = detector.parse_usage()
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Sessions and handoff commands
+# ---------------------------------------------------------------------------
+
+_SESSION_STATUS_CHOICES = ["live", "idle", "done", "stale"]
+_SESSION_STATUS_STYLES = {
+    "live": ("●", "bold green"),
+    "idle": ("○", "yellow"),
+    "done": ("✓", "green"),
+    "stale": ("◌", "dim"),
+}
+
+
+def _sessions_fail(message: str) -> NoReturn:
+    """Print an error to stderr and exit non-zero."""
+    click.echo(f"Error: {message}", err=True)
+    raise SystemExit(1)
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _session_candidate_lines(matches: list[SessionSummary], limit: int = 10) -> str:
+    """One line per candidate: short id, project, intent."""
+    width = max((len(s.project) for s in matches[:limit]), default=0)
+    lines = [f"  {s.handle}  {s.project:<{width}}  {s.intent}" for s in matches[:limit]]
+    if len(matches) > limit:
+        lines.append(f"  ... and {len(matches) - limit} more")
+    return "\n".join(lines)
+
+
+def _resolve_one_session(summaries: list[SessionSummary], ident: str, project: str | None = None) -> SessionSummary:
+    """Resolve *ident* to exactly one session or exit with a clear error."""
+    from riva.core.sessions import resolve_ident, select_project
+
+    if not summaries:
+        _sessions_fail("no Claude Code sessions found under ~/.claude/projects.")
+    pool = select_project(summaries, project) if project else summaries
+    matches = resolve_ident(pool, ident)
+    if not matches:
+        scope = f" in project '{project}'" if project else ""
+        _sessions_fail(f"no session matches '{ident}'{scope}. Run 'riva sessions' to list them.")
+    if len(matches) > 1:
+        _sessions_fail(
+            f"'{ident}' is ambiguous — {len(matches)} sessions match:\n"
+            f"{_session_candidate_lines(matches)}\n"
+            "Use a longer session-id prefix."
+        )
+    return matches[0]
+
+
+def _load_handoff(summary: SessionSummary) -> Any:
+    """Parse the transcript behind *summary* and build its brief."""
+    from riva.core.handoff import build_handoff
+    from riva.core.sessions import load_session
+
+    if not Path(summary.source_file).is_file():
+        _sessions_fail(f"transcript for {summary.handle} is gone: {summary.source_file}")
+    try:
+        return build_handoff(load_session(summary))
+    except Exception as exc:  # unreadable file, or a transcript shape the parser does not know
+        _sessions_fail(f"could not read transcript for {summary.handle}: {exc}")
+
+
+_SESSIONS_HELP_EPILOG = (
+    "Status is a heuristic read of the transcript: live = modified in the last 2 minutes; "
+    "done = ended on an assistant reply with no pending tool call and no open loop; "
+    "stale = not done and untouched for 24 hours; idle = anything else. "
+    "Sessions are ordered by their last message, which is also what --since measures."
+)
+_SESSIONS_AGENT_MIN_INTENT = 28  # hide the agent column rather than squeeze the intent below this
+_SESSIONS_MIN_INTENT = 12
+
+
+def _session_rows(found: list[SessionSummary], now: float) -> dict[str, list[str]]:
+    """Cell text for every listed session, keyed by transcript path."""
+    from riva.utils.formatting import format_relative_time
+
+    return {
+        s.source_file: [
+            f"{_SESSION_STATUS_STYLES.get(s.status, ('?', 'dim'))[0]} {s.status}",
+            s.agent,
+            s.intent,
+            format_relative_time(max(0.0, now - s.last_activity)),
+            _plural(s.turns, "turn"),
+            _plural(s.files_written, "file"),
+            f"{s.open_loop_count} open",
+            s.handle,
+        ]
+        for s in found
+    }
+
+
+def _session_column_widths(rows: list[list[str]], total_width: int) -> tuple[list[int], bool]:
+    """Fit the session list to the terminal.  Returns ``(column widths, show agent)``.
+
+    Every column is as wide as its longest cell and never shrinks, except the
+    intent, which takes what is left and is cut with an ellipsis.  When that
+    would leave the intent too little room the agent column is dropped.
+    """
+    from rich.cells import cell_len
+
+    widths = [max(cell_len(row[i]) for row in rows) for i in range(8)]
+    indent, gap, intent_col, agent_col = 2, 2, 2, 1
+
+    def room(show_agent: bool) -> int:
+        fixed = [w for i, w in enumerate(widths) if i != intent_col and (show_agent or i != agent_col)]
+        return total_width - indent - sum(fixed) - gap * len(fixed)
+
+    show_agent = room(True) >= min(widths[intent_col], _SESSIONS_AGENT_MIN_INTENT)
+    widths[intent_col] = max(_SESSIONS_MIN_INTENT, min(widths[intent_col], room(show_agent)))
+    return widths, show_agent
+
+
+@cli.group(invoke_without_command=True, epilog=_SESSIONS_HELP_EPILOG)
+@click.option("--project", default=None, help="Filter by project: exact name or path, else a substring.")
+@click.option("--since", default=None, metavar="AGE", help="Only sessions active within AGE (e.g. 30m, 12h, 2d, 1w).")
+@click.option(
+    "--status",
+    default=None,
+    type=click.Choice(_SESSION_STATUS_CHOICES, case_sensitive=False),
+    help="Filter by status (heuristic).",
+)
+@click.option("--limit", default=50, show_default=True, type=int, help="Max sessions to show (0 = no limit).")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
+@click.pass_context
+def sessions(
+    ctx: click.Context,
+    project: str | None,
+    since: str | None,
+    status: str | None,
+    limit: int,
+    as_json: bool,
+) -> None:
+    """Sessions — what each Claude Code session was for and where it stopped.
+
+    Lists sessions grouped by project, newest first, with a one-line intent,
+    turn and file counts, and the number of open loops left behind.
+    Claude Code transcripts only in this version.
+    """
+    ctx.ensure_object(dict)
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(sessions_list, project=project, since=since, status=status, limit=limit, as_json=as_json)
+
+
+@sessions.command(name="list", epilog=_SESSIONS_HELP_EPILOG)
+@click.option("--project", default=None, help="Filter by project: exact name or path, else a substring.")
+@click.option("--since", default=None, metavar="AGE", help="Only sessions active within AGE (e.g. 30m, 12h, 2d, 1w).")
+@click.option(
+    "--status",
+    default=None,
+    type=click.Choice(_SESSION_STATUS_CHOICES, case_sensitive=False),
+    help="Filter by status (heuristic).",
+)
+@click.option("--limit", default=50, show_default=True, type=int, help="Max sessions to show (0 = no limit).")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
+def sessions_list(project: str | None, since: str | None, status: str | None, limit: int, as_json: bool) -> None:
+    """List sessions grouped by project, newest first.
+
+    \b
+    --json prints a list of objects, newest first, each with:
+      session_id, short_id, agent, status, intent, project, project_path,
+      project_root, project_dir, slug, title, source_file, last_activity
+      (last message, ISO 8601 UTC), modified_at (transcript file, ISO 8601
+      UTC), started_at, ended_at, turns, actions, files_read, files_written,
+      pending_tools, open_loop_count, open_loops (list of strings)
+    """
+    import time
+
+    from rich.markup import escape
+    from rich.padding import Padding
+    from rich.text import Text
+
+    from riva.core.sessions import group_by_project, list_sessions, parse_since
+    from riva.core.storage import RivaStorage
+
+    since_seconds: float | None = None
+    if since:
+        try:
+            since_seconds = parse_since(since)
+        except ValueError as exc:
+            _sessions_fail(f"--since: {exc}")
+
+    now = time.time()
+    storage = RivaStorage()
+    try:
+        found = list_sessions(
+            storage,
+            now=now,
+            project=project,
+            since=since_seconds,
+            status=status.lower() if status else None,
+            limit=limit if limit > 0 else None,
+        )
+    finally:
+        storage.close()
+
+    if as_json:
+        click.echo(json.dumps([s.to_dict() for s in found], indent=2))
+        return
+
+    console = Console()
+    if not found:
+        filtered = bool(project or since or status)
+        hint = " matching those filters" if filtered else ""
+        console.print(f"\n[dim]No sessions found{hint}.[/dim]\n")
+        return
+
+    rows = _session_rows(found, now)
+    widths, show_agent = _session_column_widths(list(rows.values()), console.width)
+    shown = [i for i in range(8) if show_agent or i != 1]
+    justify: dict[int, Any] = {3: "right", 4: "right", 5: "right", 6: "right"}
+    column_style = {2: "bold white", 3: "dim", 7: "dim"}
+    # On a terminal too narrow even for that, let the terminal wrap the lines
+    # rather than have every column squeezed to an ellipsis.
+    needed = 2 + sum(widths[i] for i in shown) + 2 * (len(shown) - 1)
+    table_console = console if needed <= console.width else Console(width=needed)
+
+    console.print()
+    for group in group_by_project(found):
+        console.print(
+            f"[bold #00C4B3]{escape(group.project)}[/bold #00C4B3]  "
+            f"[dim]({_plural(len(group.sessions), 'session')})[/dim]"
+        )
+        # Columns: status, agent, intent, last activity, turns, files, open loops, id.
+        grid = Table.grid(padding=(0, 2))
+        for i in shown:
+            grid.add_column(
+                width=widths[i],
+                no_wrap=True,
+                overflow="ellipsis",
+                justify=justify.get(i, "left"),
+                style=column_style.get(i),
+            )
+        for s in group.sessions:
+            cells = [Text(cell) for cell in rows[s.source_file]]
+            cells[0].stylize(_SESSION_STATUS_STYLES.get(s.status, ("?", "dim"))[1])
+            cells[6].stylize("bold yellow" if s.open_loop_count else "dim")
+            grid.add_row(*(cells[i] for i in shown))
+        table_console.print(Padding(grid, (0, 0, 0, 2), expand=False))
+        console.print()
+    console.print(
+        "  [dim]Use [bold]riva sessions show <id>[/bold] for the brief, "
+        "[bold]riva handoff <id>[/bold] to pass it on. Status is heuristic.[/dim]\n"
+    )
+
+
+@sessions.command(name="show")
+@click.argument("ident")
+@click.option("--project", default=None, help="Only match sessions in this project.")
+def sessions_show(ident: str, project: str | None) -> None:
+    """Print the handoff brief for one session.
+
+    IDENT is a session-id prefix, a slug, "latest", or any part of the
+    intent (case-insensitive).  More than one match is an error.
+    """
+    from riva.core.sessions import list_sessions
+    from riva.core.storage import RivaStorage
+
+    storage = RivaStorage()
+    try:
+        summaries = list_sessions(storage, include_empty=True)
+    finally:
+        storage.close()
+
+    summary = _resolve_one_session(summaries, ident, project)
+    handoff = _load_handoff(summary)
+    click.echo(handoff.text, nl=not handoff.text.endswith("\n"))
+    Console().print(
+        f"\n  [dim]Use [bold]riva forensic timeline {summary.handle}[/bold] for the event-by-event timeline.[/dim]\n"
+    )
+
+
+@sessions.command(name="reindex")
+@click.option("--json", "as_json", is_flag=True, help="Output as JSON.")
+def sessions_reindex(as_json: bool) -> None:
+    """Drop the cached session index and rebuild it from the transcripts."""
+    from riva.core.sessions import reindex
+    from riva.core.storage import RivaStorage
+
+    storage = RivaStorage()
+    try:
+        stats = reindex(storage)
+    finally:
+        storage.close()
+
+    if as_json:
+        click.echo(json.dumps(stats.to_dict(), indent=2))
+        return
+    skipped = f", {stats.failed} unreadable and skipped" if stats.failed else ""
+    Console().print(
+        f"\n  [green]Reindexed[/green] {_plural(stats.total, 'session')} ({stats.pruned} pruned{skipped}).\n"
+    )
+
+
+@cli.command()
+@click.argument("ident", required=False)
+@click.option(
+    "--latest", is_flag=True, help="Pick the most recent session that is not done (the default without IDENT)."
+)
+@click.option("--project", default=None, help="Only consider sessions in this project.")
+@click.option(
+    "--out",
+    "out_path",
+    default=None,
+    type=click.Path(dir_okay=False, path_type=Path),
+    help="Write the brief to this file.",
+)
+@click.option("--clipboard", is_flag=True, help="Copy the brief to the system clipboard.")
+@click.option("--inject", is_flag=True, help="Write the brief into the project's CLAUDE.md (own marker block).")
+def handoff(
+    ident: str | None,
+    latest: bool,
+    project: str | None,
+    out_path: Path | None,
+    clipboard: bool,
+    inject: bool,
+) -> None:
+    """Write a handoff brief for a session — goal, decisions, changes, open loops.
+
+    IDENT is a session-id prefix, a slug, or any part of the intent
+    (case-insensitive).  Without IDENT the most recent session that is not
+    done is used.  The brief is deterministic Markdown built from the
+    transcript alone; a copy is always kept in ~/.config/riva/handoffs/.
+
+    \b
+    Examples:
+        riva handoff                       # brief for the latest unfinished session
+        riva handoff a1b2c3d --clipboard   # copy it for the next agent
+        riva handoff --latest --project api --inject
+
+    --inject replaces any earlier handoff block in CLAUDE.md and leaves the
+    rest of the file alone; `riva workspace eject` removes it.
+    """
+    from riva.core.handoff import (
+        HandoffError,
+        copy_to_clipboard,
+        inject_brief,
+        pick_latest,
+        save_brief,
+        write_brief,
+    )
+    from riva.core.sessions import list_sessions
+    from riva.core.storage import RivaStorage
+
+    if ident and latest:
+        _sessions_fail("pass either a session identifier or --latest, not both.")
+
+    storage = RivaStorage()
+    try:
+        summaries = list_sessions(storage, include_empty=True)
+    finally:
+        storage.close()
+
+    if not summaries:
+        _sessions_fail("no Claude Code sessions found under ~/.claude/projects.")
+
+    if ident:
+        summary = _resolve_one_session(summaries, ident, project)
+    else:
+        picked = pick_latest(summaries, project)
+        if picked is None:
+            scope = f" in project '{project}'" if project else ""
+            _sessions_fail(
+                f"no unfinished session found{scope} — every session looks done. "
+                "Pass an identifier instead (see 'riva sessions')."
+            )
+        summary = picked
+
+    brief = _load_handoff(summary)
+
+    try:
+        save_brief(brief)
+    except OSError as exc:
+        click.echo(f"Warning: could not save a copy of the brief: {exc}", err=True)
+
+    if not (out_path or clipboard or inject):
+        click.echo(brief.text, nl=not brief.text.endswith("\n"))
+        return
+
+    failed = False
+    if out_path:
+        try:
+            written = write_brief(brief, out_path)
+            click.echo(brief.confirmation(f"written to {written}"))
+        except OSError as exc:
+            click.echo(f"Error: could not write {out_path}: {exc}", err=True)
+            failed = True
+    if clipboard:
+        try:
+            copy_to_clipboard(brief.text)
+            click.echo(brief.confirmation("copied"))
+        except HandoffError as exc:
+            click.echo(f"Error: --clipboard: {exc}", err=True)
+            failed = True
+    if inject:
+        try:
+            target = inject_brief(brief)
+            click.echo(brief.confirmation(f"injected into {target}"))
+        except (HandoffError, OSError, UnicodeError) as exc:
+            click.echo(f"Error: --inject: {exc}", err=True)
+            failed = True
+    if failed:
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------

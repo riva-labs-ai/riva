@@ -127,6 +127,7 @@ It **observes agent behavior** but does not execute agent actions.
 - **Environment scanning** — detect exposed API keys in environment variables
 - **Sandbox detection** — detect whether agents run inside containers (Docker, Podman, containerd, LXC) or directly on the host
 - **Session forensics** — `riva forensic` deep-dive analysis of agent session transcripts — timeline, patterns, decisions, efficiency metrics; works for both interactive and non-interactive (API/MCP) sessions
+- **Sessions and handoff** — `riva sessions` lists every Claude Code session by project with a one-line intent, status, and open-loop count; `riva handoff` turns any session into a deterministic Markdown brief (goal, decisions, files changed, open loops, where it stopped) you can print, copy, or inject into `CLAUDE.md` for the next agent
 - **Skills system** — `riva skills` tracks workflows across sessions with usage count, success rate, backtrack rate, and avg token cost; discoverable from all agents (Claude Code commands/skills, Kiro hooks/specs, Cursor rules, Continue slash commands, Windsurf memories, Codex/Gemini instructions, Cline rules)
 - **OpenTelemetry export** — `riva otel` pushes metrics, logs, and traces to any OTel-compatible backend (Datadog, Grafana, Jaeger) via OTLP
 - **Boundary monitoring** — continuous policy evaluation every poll cycle — flag violations for file access, network connections, process trees, and privilege
@@ -337,6 +338,51 @@ riva forensic trends --limit 50 --json    # JSON output
 ```
 
 Session identifiers: `latest`, a session slug (e.g. `witty-shimmying-haven`), a UUID prefix, or a full UUID.
+
+### `riva sessions`
+
+Session index — what each Claude Code session was for, and where it stopped.
+
+```bash
+riva sessions                             # All sessions, grouped by project, newest first
+riva sessions --project riva --since 2d   # One project, active in the last 2 days
+riva sessions --status idle               # live, idle, done or stale
+riva sessions --limit 10 --json           # JSON output
+riva sessions show <ident>                # Handoff brief for one session
+riva sessions reindex                     # Drop and rebuild the cached index
+```
+
+```
+riva-server  (3 sessions)
+  ● live   Claude Code  Add Supabase magic-link sign-in to static pages   2m ago  41 turns  7 files  2 open  a1b2c3d4
+  ○ idle   Claude Code  Fix concurrent alembic upgrade race               3h ago  12 turns   1 file  0 open  9f8e7d6c
+  ✓ done   Claude Code  Contact form with SMTP delivery                   1d ago  28 turns  9 files  0 open  4c5d6e7f
+```
+
+Session identifiers: a session-id prefix, a slug, `latest`, or any part of the intent (case-insensitive). If more than one session matches, the command stops and lists the candidates. `--project` takes a project name or path; an exact match wins, otherwise it is a substring. On a narrow terminal only the intent is shortened, and the agent column is dropped before the intent gets too small to read.
+
+The intent is taken from the first substantive prompt, with boilerplate and pasted blocks stripped. Open loops are things the session left behind: an unanswered prompt, an interruption, a tool call that never returned, a failure that was never retried successfully, or a `TODO` comment it wrote (outside tests and docs). Sessions are ordered by their last message, which is also what the relative time and `--since` use; the transcript's modification time only decides `live` and `stale`. Status is a heuristic read of the transcript — `live` (modified in the last 2 minutes), `done` (ended on a reply with nothing pending and no open loops), `stale` (not done and untouched for 24 hours), otherwise `idle`.
+
+`--json` prints a list of objects, newest first: `session_id`, `short_id`, `agent`, `status`, `intent`, `project`, `project_path`, `project_root`, `project_dir`, `slug`, `title`, `source_file`, `last_activity` (last message, ISO 8601 UTC), `modified_at` (transcript file, ISO 8601 UTC), `started_at`, `ended_at`, `turns`, `actions`, `files_read`, `files_written`, `pending_tools`, `open_loop_count`, `open_loops` (list of strings).
+
+The index is cached in `~/.config/riva/riva.db` and a transcript is re-read only when its size or modification time changes. The cache holds metadata, counts and the open-loop lines — never transcript bodies. Claude Code transcripts only for now.
+
+### `riva handoff`
+
+Handoff brief — a Markdown summary of one session for whoever (or whichever agent) picks it up next.
+
+```bash
+riva handoff                              # Latest session that is not done, printed to stdout
+riva handoff <ident>                      # A specific session
+riva handoff --latest --project riva      # Latest unfinished session in one project
+riva handoff <ident> --out brief.md       # Write to a file
+riva handoff <ident> --clipboard          # Copy to the clipboard
+riva handoff <ident> --inject             # Write into the project's CLAUDE.md
+```
+
+The brief has a fixed layout: **Goal**, **Decisions**, **Changed**, **Read but not changed**, **Open loops**, and **Where it stopped**, each citing turn numbers. It is built from the transcript alone, with no model call, so the same transcript always gives byte-identical output. Decisions are picked up from explicit cue phrases only ("I decided", "going with", "instead of", `DECISION:` tags), so an empty section means none was stated that way, not that none was made. Every brief is also saved to `~/.config/riva/handoffs/<session-id>.md`.
+
+`--inject` writes the brief into `CLAUDE.md` at the session's project root, between `<!-- RIVA-HANDOFF:BEGIN -->` and `<!-- RIVA-HANDOFF:END -->`. A new handoff replaces the previous one, content outside the markers is left alone (line endings included), and the block is independent of the rules block written by `riva workspace inject`. `riva workspace eject` removes both.
 
 ### `riva skills`
 
@@ -920,9 +966,11 @@ src/riva/
 │   ├── boundary.py      # Continuous boundary policy engine
 │   ├── env_scanner.py   # Environment variable scanning
 │   ├── forensic.py      # Session forensics (timeline, patterns, decisions)
+│   ├── handoff.py       # Handoff briefs (render, save, clipboard, inject)
 │   ├── monitor.py       # Resource monitoring (CPU, memory)
 │   ├── sandbox.py       # Sandbox / container detection
 │   ├── scanner.py       # Process scanning
+│   ├── sessions.py      # Session index (intent, status, open loops, cache)
 │   └── usage_stats.py   # Token/tool usage parsing
 ├── otel/                # OpenTelemetry exporter
 │   ├── config.py        # OTel configuration loading

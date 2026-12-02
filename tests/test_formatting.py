@@ -1,6 +1,13 @@
 """Tests for riva.utils.formatting."""
 
-from riva.utils.formatting import format_bytes, format_mb, format_number, format_uptime, mask_secret
+from riva.utils.formatting import (
+    format_bytes,
+    format_mb,
+    format_number,
+    format_relative_time,
+    format_uptime,
+    mask_secret,
+)
 
 
 class TestMaskSecret:
@@ -112,3 +119,27 @@ class TestFormatNumber:
 
     def test_below_thousand(self):
         assert format_number(500) == "500"
+
+
+class TestFormatRelativeTime:
+    def test_just_now(self):
+        assert format_relative_time(0) == "just now"
+        assert format_relative_time(4.9) == "just now"
+
+    def test_negative_is_just_now(self):
+        assert format_relative_time(-30) == "just now"
+
+    def test_seconds(self):
+        assert format_relative_time(42) == "42s ago"
+
+    def test_minutes(self):
+        assert format_relative_time(60) == "1m ago"
+        assert format_relative_time(3599) == "59m ago"
+
+    def test_hours(self):
+        assert format_relative_time(3600) == "1h ago"
+        assert format_relative_time(86399) == "23h ago"
+
+    def test_days(self):
+        assert format_relative_time(86400) == "1d ago"
+        assert format_relative_time(40 * 86400) == "40d ago"

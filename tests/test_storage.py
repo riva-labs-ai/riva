@@ -28,6 +28,7 @@ class TestRivaStorage:
         tables = [row["name"] for row in cursor.fetchall()]
         assert "agents" in tables
         assert "snapshots" in tables
+        assert "sessions_index" in tables
         assert "network_connections" in tables
         assert "audit_events" in tables
 
@@ -176,3 +177,69 @@ class TestRivaStorage:
         snapshots = s2.get_snapshots(hours=1.0)
         assert len(snapshots) == 1
         s2.close()
+
+
+class TestSessionsIndex:
+    def _row(self, **overrides):
+        row = {
+            "file_path": "/t/projects/-work-demo/abc.jsonl",
+            "session_id": "abc",
+            "mtime_ns": 1_700_000_000_123_456_789,
+            "size_bytes": 2048,
+            "agent": "Claude Code",
+            "index_version": 3,
+            "intent": "Add a health endpoint",
+            "project": "demo",
+            "project_root": "/work/demo",
+            "turns": 4,
+            "ended_clean": True,
+            "open_loops": ["Turn 4: prompt never answered"],
+        }
+        row.update(overrides)
+        return row
+
+    def test_upsert_and_read_back(self, storage):
+        storage.upsert_session_index(**self._row())
+        rows = storage.get_session_index()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["mtime_ns"] == 1_700_000_000_123_456_789
+        assert row["size_bytes"] == 2048
+        assert row["index_version"] == 3
+        assert row["ended_clean"] is True
+        assert row["open_loops"] == ["Turn 4: prompt never answered"]
+        assert row["slug"] is None and row["files_written"] == 0
+
+    def test_upsert_replaces_by_file_path(self, storage):
+        storage.upsert_session_index(**self._row())
+        storage.upsert_session_index(**self._row(turns=9, open_loops=[]))
+        rows = storage.get_session_index()
+        assert len(rows) == 1
+        assert rows[0]["turns"] == 9 and rows[0]["open_loops"] == []
+
+    def test_newest_first(self, storage):
+        storage.upsert_session_index(**self._row(file_path="/old.jsonl", mtime_ns=1))
+        storage.upsert_session_index(**self._row(file_path="/new.jsonl", mtime_ns=2))
+        assert [r["file_path"] for r in storage.get_session_index()] == ["/new.jsonl", "/old.jsonl"]
+
+    def test_delete_and_clear(self, storage):
+        storage.upsert_session_index(**self._row(file_path="/a.jsonl"))
+        storage.upsert_session_index(**self._row(file_path="/b.jsonl"))
+        storage.upsert_session_index(**self._row(file_path="/c.jsonl"))
+        assert storage.delete_session_index([]) == 0
+        assert storage.delete_session_index(["/a.jsonl"]) == 1
+        assert len(storage.get_session_index()) == 2
+        assert storage.clear_session_index() == 2
+        assert storage.get_session_index() == []
+
+    def test_survives_cleanup(self, storage):
+        storage.upsert_session_index(**self._row())
+        storage.cleanup(retention_days=0)
+        assert len(storage.get_session_index()) == 1
+
+    def test_corrupt_open_loops_decode_to_empty(self, storage):
+        storage.upsert_session_index(**self._row())
+        conn = storage._get_conn()
+        conn.execute("UPDATE sessions_index SET open_loops = 'not json'")
+        conn.commit()
+        assert storage.get_session_index()[0]["open_loops"] == []

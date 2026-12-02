@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 from riva.core.rules import (
+    HANDOFF_MARKER_BEGIN,
+    HANDOFF_MARKER_END,
     MARKER_BEGIN,
     MARKER_END,
+    inject_handoff,
     inject_rules,
     inject_rules_claude_code,
     inject_rules_codex,
     inject_rules_cursor,
     load_rules,
+    remove_all_injected,
     remove_injected_rules,
 )
 
@@ -144,3 +148,87 @@ class TestRemoveInjectedRules:
     def test_no_files_to_modify(self, tmp_path):
         modified = remove_injected_rules(tmp_path)
         assert modified == []
+
+    def test_files_without_a_block_are_left_alone(self, tmp_path):
+        (tmp_path / "CLAUDE.md").write_text("# My Project\n\n\n")
+        (tmp_path / "AGENTS.md").write_text("\n")
+        assert remove_injected_rules(tmp_path) == []
+        assert (tmp_path / "CLAUDE.md").read_text() == "# My Project\n\n\n"
+        assert (tmp_path / "AGENTS.md").read_text() == "\n"
+
+    def test_inject_then_eject_restores_user_file(self, tmp_path):
+        riva_dir = _make_rules(tmp_path)
+        rules = load_rules(riva_dir)
+        original = "# My Project\n\nExisting content.\n"
+        (tmp_path / "CLAUDE.md").write_text(original)
+        inject_rules_claude_code(rules, tmp_path)
+        inject_rules_claude_code(rules, tmp_path)
+        remove_injected_rules(tmp_path)
+        assert (tmp_path / "CLAUDE.md").read_text() == original
+
+
+class TestLineEndingsAndEncoding:
+    USER = b"# My project\r\n\r\nnotes here\r\n"
+
+    def test_crlf_file_keeps_its_line_endings_through_inject_and_eject(self, tmp_path):
+        target = tmp_path / "CLAUDE.md"
+        target.write_bytes(self.USER)
+
+        inject_handoff("# Handoff\n\nline two\n", tmp_path)
+        injected = target.read_bytes()
+        assert injected.startswith(self.USER)
+        assert b"\n" not in injected.replace(b"\r\n", b"")  # no bare LF anywhere
+        assert HANDOFF_MARKER_BEGIN.encode() + b"\r\n# Handoff\r\n\r\nline two\r\n" in injected
+
+        inject_rules_claude_code(load_rules(_make_rules(tmp_path)), tmp_path)
+        inject_handoff("# Second handoff\n", tmp_path)
+        both = target.read_bytes()
+        assert both.startswith(self.USER)
+        assert b"\n" not in both.replace(b"\r\n", b"")
+        assert both.count(HANDOFF_MARKER_BEGIN.encode()) == 1 and both.count(MARKER_BEGIN.encode()) == 1
+        assert b"# Handoff\r\n" not in both
+
+        remove_all_injected(tmp_path)
+        assert target.read_bytes() == self.USER
+
+    def test_lf_file_stays_lf(self, tmp_path):
+        target = tmp_path / "CLAUDE.md"
+        target.write_bytes(b"# My project\n\nnotes here\n")
+        inject_handoff("# Handoff\n", tmp_path)
+        assert b"\r" not in target.read_bytes()
+        remove_all_injected(tmp_path)
+        assert target.read_bytes() == b"# My project\n\nnotes here\n"
+
+    def test_written_as_utf8_whatever_the_locale(self, tmp_path, monkeypatch):
+        import locale
+
+        monkeypatch.setattr(locale, "getpreferredencoding", lambda *args: "cp1252")
+        target = tmp_path / "CLAUDE.md"
+        target.write_bytes("# Café notes\n".encode())
+        inject_handoff("start → end · done", tmp_path)
+        data = target.read_bytes()
+        assert "start → end · done".encode() in data
+        assert data.startswith("# Café notes\n".encode())
+        inject_rules_claude_code(load_rules(_make_rules(tmp_path)), tmp_path)
+        remove_all_injected(tmp_path)
+        assert target.read_bytes() == "# Café notes\n".encode()
+
+    def test_new_file_is_utf8(self, tmp_path, monkeypatch):
+        import locale
+
+        monkeypatch.setattr(locale, "getpreferredencoding", lambda *args: "cp1252")
+        inject_handoff("start → end", tmp_path)
+        text = (tmp_path / "CLAUDE.md").read_bytes().decode("utf-8")
+        assert text == f"{HANDOFF_MARKER_BEGIN}\nstart → end\n{HANDOFF_MARKER_END}\n"
+
+    def test_file_in_a_legacy_encoding_keeps_its_bytes(self, tmp_path, monkeypatch):
+        import locale
+
+        monkeypatch.setattr(locale, "getpreferredencoding", lambda *args: "cp1252")
+        legacy = "# Café notes\n".encode("cp1252")  # not valid UTF-8
+        target = tmp_path / "CLAUDE.md"
+        target.write_bytes(legacy)
+        inject_handoff("plain ascii brief", tmp_path)
+        assert target.read_bytes().startswith(legacy)
+        remove_all_injected(tmp_path)
+        assert target.read_bytes() == legacy

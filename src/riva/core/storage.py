@@ -172,6 +172,36 @@ class RivaStorage:
                 ON hook_events(session_id);
             CREATE INDEX IF NOT EXISTS idx_hook_events_type
                 ON hook_events(event_type);
+
+            CREATE TABLE IF NOT EXISTS sessions_index (
+                file_path TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                agent TEXT,
+                mtime_ns INTEGER NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                index_version INTEGER DEFAULT 0,
+                slug TEXT,
+                title TEXT,
+                intent TEXT DEFAULT '',
+                project TEXT DEFAULT '',
+                project_root TEXT,
+                project_dir TEXT,
+                started_at TEXT,
+                ended_at TEXT,
+                turns INTEGER DEFAULT 0,
+                actions INTEGER DEFAULT 0,
+                files_read INTEGER DEFAULT 0,
+                files_written INTEGER DEFAULT 0,
+                pending_tools INTEGER DEFAULT 0,
+                ended_clean INTEGER DEFAULT 0,
+                open_loops TEXT DEFAULT '[]',
+                indexed_at REAL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_index_session
+                ON sessions_index(session_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_index_mtime
+                ON sessions_index(mtime_ns);
         """)
         conn.commit()
 
@@ -786,6 +816,108 @@ class RivaStorage:
             (skill_id, workspace),
         )
         conn.commit()
+
+    # --- Sessions index ---------------------------------------------------
+
+    def upsert_session_index(
+        self,
+        *,
+        file_path: str,
+        session_id: str,
+        mtime_ns: int,
+        size_bytes: int,
+        agent: str | None = None,
+        index_version: int = 0,
+        slug: str | None = None,
+        title: str | None = None,
+        intent: str = "",
+        project: str = "",
+        project_root: str | None = None,
+        project_dir: str | None = None,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        turns: int = 0,
+        actions: int = 0,
+        files_read: int = 0,
+        files_written: int = 0,
+        pending_tools: int = 0,
+        ended_clean: bool = False,
+        open_loops: list[str] | None = None,
+    ) -> None:
+        """Insert or replace the cached summary of one session transcript.
+
+        Only metadata, counts and the open-loop strings are stored; the
+        transcript body never is.
+        """
+        import json
+
+        conn = self._get_conn()
+        conn.execute(
+            """INSERT OR REPLACE INTO sessions_index
+               (file_path, session_id, agent, mtime_ns, size_bytes, index_version,
+                slug, title, intent, project, project_root, project_dir,
+                started_at, ended_at, turns, actions, files_read, files_written,
+                pending_tools, ended_clean, open_loops, indexed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                file_path,
+                session_id,
+                agent,
+                mtime_ns,
+                size_bytes,
+                index_version,
+                slug,
+                title,
+                intent,
+                project,
+                project_root,
+                project_dir,
+                started_at,
+                ended_at,
+                turns,
+                actions,
+                files_read,
+                files_written,
+                pending_tools,
+                1 if ended_clean else 0,
+                json.dumps(open_loops or []),
+                time.time(),
+            ),
+        )
+        conn.commit()
+
+    def get_session_index(self) -> list[dict]:
+        """Retrieve every cached session summary, most recently modified first."""
+        import json
+
+        conn = self._get_conn()
+        rows = conn.execute("SELECT * FROM sessions_index ORDER BY mtime_ns DESC, file_path").fetchall()
+        result = []
+        for row in rows:
+            d = dict(row)
+            try:
+                d["open_loops"] = json.loads(d.get("open_loops") or "[]")
+            except (ValueError, TypeError):
+                d["open_loops"] = []
+            d["ended_clean"] = bool(d.get("ended_clean"))
+            result.append(d)
+        return result
+
+    def delete_session_index(self, file_paths: list[str]) -> int:
+        """Delete cached summaries for the given transcript paths."""
+        if not file_paths:
+            return 0
+        conn = self._get_conn()
+        conn.executemany("DELETE FROM sessions_index WHERE file_path = ?", [(fp,) for fp in file_paths])
+        conn.commit()
+        return len(file_paths)
+
+    def clear_session_index(self) -> int:
+        """Drop every cached session summary. Returns the number of rows removed."""
+        conn = self._get_conn()
+        cursor = conn.execute("DELETE FROM sessions_index")
+        conn.commit()
+        return cursor.rowcount
 
     def close(self) -> None:
         """Close the database connection for the current thread."""

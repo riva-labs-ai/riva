@@ -63,3 +63,17 @@ def format_number(n: int | float) -> str:
             formatted = f"{value:.1f}"
             return f"{formatted}{suffix}"
     return str(n)
+
+
+def format_relative_time(seconds: float) -> str:
+    """Format an age in seconds as a short relative time, e.g. ``5m ago``."""
+    total = int(seconds)
+    if total < 5:
+        return "just now"
+    if total < 60:
+        return f"{total}s ago"
+    if total < 3600:
+        return f"{total // 60}m ago"
+    if total < 86400:
+        return f"{total // 3600}h ago"
+    return f"{total // 86400}d ago"

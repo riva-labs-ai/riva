@@ -12,6 +12,7 @@ Philosophy:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,35 @@ class Action:
     files_touched: list[str] = field(default_factory=list)
     timestamp: str | None = None
     success: bool = True
+    # Authoritative failure flag from the transcript (``is_error`` on the tool
+    # result, or the shape of the result payload).  ``None`` means the
+    # transcript did not say and ``success`` came from the text heuristic.
+    is_error: bool | None = None
+    # The user rejected the tool call; not a tool failure.
+    denied: bool = False
+    # False while a parsed tool call has no result yet.  Defaults to True so
+    # hand-built Actions are unaffected.
+    answered: bool = True
+    # TODO/FIXME/XXX lines this action wrote (bounded), and markers it removed.
+    todo_markers: list[str] = field(default_factory=list)
+    todo_removed: list[str] = field(default_factory=list)
+
+
+@dataclass
+class QueuedPrompt:
+    """A prompt the user typed while the agent was busy.
+
+    The harness absorbs it into the running turn, so the turn it arrived in
+    stays one :class:`Turn`.  The counts say how far that turn had got when
+    the prompt arrived, so a consumer can split the turn there.
+    """
+
+    prompt: str
+    timestamp: str | None = None
+    actions_before: int = 0
+    text_blocks_before: int = 0
+    thinking_before: int = 0
+    ended_with_text: bool = False  # the turn's ``ends_with_text`` at that moment
 
 
 @dataclass
@@ -56,6 +86,19 @@ class Turn:
     cwd: str | None = None
     is_dead_end: bool = False
     skill_id: str | None = None  # set when a skill invocation is detected in the prompt
+    # What produced the prompt: human, command, meta, notification, interrupt
+    # or continuation.  Only "human" turns were typed by the user.
+    kind: str = "human"
+    interrupted: bool = False  # the user interrupted this turn
+    has_api_error: bool = False  # a synthetic API-error reply was recorded
+    # True when the last thing the assistant did was write a real text reply
+    # (no tool call after it, not an API error).
+    ends_with_text: bool = False
+    last_text: str = ""  # the last real assistant text block of the turn
+    # Real assistant text blocks in order (``response_text`` joins them unseparated).
+    text_blocks: list[str] = field(default_factory=list)
+    # Prompts typed mid-turn, in arrival order (see :class:`QueuedPrompt`).
+    queued_prompts: list[QueuedPrompt] = field(default_factory=list)
 
     @property
     def total_tokens(self) -> int:
@@ -80,7 +123,12 @@ class Turn:
     @property
     def files_written(self) -> list[str]:
         return _unique(
-            [f for a in self.actions if a.tool_name in ("Edit", "Write", "NotebookEdit") for f in a.files_touched]
+            [
+                f
+                for a in self.actions
+                if a.tool_name in ("Edit", "Write", "MultiEdit", "NotebookEdit")
+                for f in a.files_touched
+            ]
         )
 
 
@@ -105,6 +153,12 @@ class ForensicSession:
     model: str | None = None
     git_branch: str | None = None
     source_file: str | None = None
+    cwd: str | None = None  # first working directory recorded in the transcript
+    ai_title: str | None = None  # agent-generated session title, when recorded
+    first_message_at: str | None = None  # first/last user or assistant event
+    last_message_at: str | None = None
+    # Tool calls that never received a result before the transcript ended.
+    pending_actions: list[Action] = field(default_factory=list)
 
     turns: list[Turn] = field(default_factory=list)
     patterns: list[SessionPattern] = field(default_factory=list)
@@ -233,7 +287,7 @@ _FAILURE_SIGNALS = (
 def _extract_input_summary(tool_name: str, tool_input: dict) -> str:
     if tool_name == "Read":
         return tool_input.get("file_path", "?")
-    if tool_name in ("Edit", "Write"):
+    if tool_name in ("Edit", "Write", "MultiEdit"):
         return tool_input.get("file_path", "?")
     if tool_name == "Glob":
         return tool_input.get("pattern", "?")
@@ -261,7 +315,7 @@ def _extract_input_summary(tool_name: str, tool_input: dict) -> str:
 
 
 def _extract_files(tool_name: str, tool_input: dict) -> list[str]:
-    if tool_name in ("Read", "Edit", "Write"):
+    if tool_name in ("Read", "Edit", "Write", "MultiEdit"):
         fp = tool_input.get("file_path")
         return [fp] if fp else []
     if tool_name == "NotebookEdit":
@@ -275,6 +329,105 @@ def _looks_like_failure(output: str) -> bool:
         return False
     check = output[:500]
     return any(sig in check for sig in _FAILURE_SIGNALS)
+
+
+def _result_failed(block: dict, tool_use_result: object, result_str: str) -> tuple[bool, bool | None]:
+    """Decide whether a tool result is a failure.
+
+    Returns ``(failed, is_error)`` where ``is_error`` is the authoritative
+    flag, or ``None`` when the transcript carries no signal and the text
+    heuristic had to decide.
+    """
+    if "is_error" in block:
+        failed = bool(block["is_error"])
+        return failed, failed
+    # Claude Code records a structured payload on success and a bare error
+    # string on failure.
+    if isinstance(tool_use_result, str):
+        return True, True
+    if isinstance(tool_use_result, dict):
+        return False, False
+    return _looks_like_failure(result_str), None
+
+
+_INTERRUPT_RE = re.compile(r"^\[Request interrupted by user[^\]]*\]$")
+_CONTINUATION_PREFIX = "This session is being continued from a previous conversation"
+_COMMAND_PREFIXES = (
+    "<command-name>",
+    "<command-message>",
+    "<local-command-stdout>",
+    "<local-command-stderr>",
+    "<local-command-caveat>",
+    "<bash-input>",
+    "<bash-stdout>",
+    "<bash-stderr>",
+)
+
+
+def _classify_prompt(event: dict, text: str) -> str:
+    """Classify what produced a user prompt event (see ``Turn.kind``)."""
+    stripped = text.lstrip()
+    if event.get("isCompactSummary") or stripped.startswith(_CONTINUATION_PREFIX):
+        return "continuation"
+    if event.get("interruptedMessageId") or _INTERRUPT_RE.match(stripped.rstrip()):
+        return "interrupt"
+    origin = event.get("origin")
+    origin_kind = origin.get("kind") if isinstance(origin, dict) else None
+    if (origin_kind and origin_kind != "human") or stripped.startswith("<task-notification>"):
+        return "notification"
+    if event.get("isMeta"):
+        return "meta"
+    if stripped.startswith(_COMMAND_PREFIXES):
+        return "command"
+    return "human"
+
+
+# A marker only counts when it opens a comment ("# TODO: ...", "// FIXME(me) ...").
+# Prose and strings that merely mention the word are not unfinished work.
+_TODO_RE = re.compile(r"(?:^|\s)(?:#|//|/\*+|\*|--|<!--|;|%)\s*(?:TODO|FIXME|XXX)\b(?=[:\s(]|$)")
+_MAX_TODO_MARKERS = 3
+_MAX_TODO_LINE = 120
+
+
+def _todo_lines(text: object) -> list[str]:
+    """Return the stripped lines of *text* that carry a TODO/FIXME/XXX comment marker."""
+    if not isinstance(text, str) or not text:
+        return []
+    return _unique([line.strip()[:_MAX_TODO_LINE] for line in text.splitlines() if _is_todo_line(line)])
+
+
+def _is_todo_line(line: str) -> bool:
+    match = _TODO_RE.search(line)
+    if not match:
+        return False
+    # An odd number of quotes before the comment leader means it sits inside a
+    # string literal (e.g. a test asserting on a marker), not in a comment.
+    before = line[: match.start()]
+    return before.count('"') % 2 == 0 and before.count("'") % 2 == 0
+
+
+def _extract_todo_markers(tool_name: str, tool_input: dict) -> tuple[list[str], list[str]]:
+    """Return ``(written, removed)`` marker lines for a file-writing tool call.
+
+    Only the marker lines are kept, never the written content.  Markers that
+    were already in the replaced text are not attributed to the session.
+    """
+    if tool_name not in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        return [], []
+    new_lines: list[str] = []
+    old_lines: list[str] = []
+    for key in ("content", "new_string", "new_source"):
+        new_lines.extend(_todo_lines(tool_input.get(key)))
+    old_lines.extend(_todo_lines(tool_input.get("old_string")))
+    edits = tool_input.get("edits")
+    if isinstance(edits, list):
+        for edit in edits:
+            if isinstance(edit, dict):
+                new_lines.extend(_todo_lines(edit.get("new_string")))
+                old_lines.extend(_todo_lines(edit.get("old_string")))
+    written = [m for m in _unique(new_lines) if m not in old_lines]
+    removed = [m for m in _unique(old_lines) if m not in new_lines]
+    return written[:_MAX_TODO_MARKERS], removed[:_MAX_TODO_MARKERS]
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +528,22 @@ def resolve_session(identifier: str, config_dir: Path | None = None) -> Path | N
 # ---------------------------------------------------------------------------
 
 
+def _queued_prompt(event: dict) -> str | None:
+    """Return the text of a human prompt queued mid-turn, if *event* is one."""
+    attachment = event.get("attachment")
+    if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+        return None
+    if attachment.get("commandMode") != "prompt":
+        return None
+    origin = attachment.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return None
+    prompt = attachment.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        return prompt.strip()
+    return None
+
+
 def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
     """Parse a Claude Code session JSONL into a ForensicSession.
 
@@ -410,14 +579,43 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
             session.slug = event["slug"]
         if not session.git_branch and event.get("gitBranch"):
             session.git_branch = event["gitBranch"]
-        sid = event.get("sessionId")
+        sid = event.get("sessionId") or event.get("session_id")
         if sid:
-            session.session_id = sid
+            session.session_id = str(sid)
+        if not session.cwd and event.get("cwd"):
+            session.cwd = event["cwd"]
+        if event_type == "ai-title" and event.get("aiTitle"):
+            session.ai_title = str(event["aiTitle"])
+
+        # A prompt typed while the agent was busy is absorbed mid-turn and
+        # recorded only as an attachment.  The turn is not split here (turn
+        # numbering stays what it always was); the prompt is noted on it.
+        if event_type == "attachment":
+            queued = _queued_prompt(event)
+            if queued and current_turn is not None:
+                current_turn.queued_prompts.append(
+                    QueuedPrompt(
+                        prompt=queued,
+                        timestamp=timestamp,
+                        actions_before=len(current_turn.actions),
+                        text_blocks_before=len(current_turn.text_blocks),
+                        thinking_before=len(current_turn.thinking),
+                        ended_with_text=current_turn.ends_with_text,
+                    )
+                )
+            continue
 
         if event_type not in ("user", "assistant"):
             continue
 
-        message = event.get("message", {})
+        if timestamp:
+            if not session.first_message_at:
+                session.first_message_at = timestamp
+            session.last_message_at = timestamp
+
+        message = event.get("message")
+        if not isinstance(message, dict):
+            continue
         role = message.get("role")
         content = message.get("content")
 
@@ -438,16 +636,19 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
                     parts = []
                     for block in content:
                         if isinstance(block, dict) and block.get("type") == "text":
-                            t = block.get("text", "").strip()
-                            if t:
-                                parts.append(t)
+                            t = block.get("text")
+                            if isinstance(t, str) and t.strip():
+                                parts.append(t.strip())
                         elif isinstance(block, str):
                             parts.append(block.strip())
                     if parts:
                         prompt_text = "\n".join(parts)
 
             if prompt_text is not None:
+                kind = _classify_prompt(event, prompt_text)
                 if current_turn is not None:
+                    if kind == "interrupt":
+                        current_turn.interrupted = True
                     if timestamp:
                         current_turn.timestamp_end = timestamp
                     session.turns.append(current_turn)
@@ -459,6 +660,7 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
                     cwd=event.get("cwd"),
                     git_branch=event.get("gitBranch"),
                     skill_id=_detect_skill_invocation(prompt_text),
+                    kind=kind,
                 )
                 turn_index += 1
                 continue
@@ -486,9 +688,13 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
                 if tool_use_id in pending_tools:
                     action = pending_tools.pop(tool_use_id)
                     action.output_preview = result_str[:200]
-                    action.success = not _looks_like_failure(result_str)
-
+                    action.answered = True
                     tur = event.get("toolUseResult")
+                    failed, action.is_error = _result_failed(block, tur, result_str)
+                    action.success = not failed
+                    if event.get("toolDenialKind"):
+                        action.denied = True
+
                     if isinstance(tur, dict) and tur.get("durationMs"):
                         action.duration_ms = tur["durationMs"]
                     if isinstance(tur, dict) and tur.get("filenames"):
@@ -497,7 +703,7 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
                                 action.files_touched.append(fn)
 
                     # Only Bash failures mark a turn as dead-end
-                    if not action.success and action.tool_name == "Bash" and current_turn:
+                    if not action.success and not action.denied and action.tool_name == "Bash" and current_turn:
                         current_turn.is_dead_end = True
             continue
 
@@ -516,6 +722,12 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
                 current_turn.tokens_cache_read += usage.get("cache_read_input_tokens", 0)
                 current_turn.tokens_cache_create += usage.get("cache_creation_input_tokens", 0)
 
+            # A synthetic API-error reply (e.g. "not logged in") is not an answer.
+            is_api_error = bool(event.get("isApiErrorMessage")) or model == "<synthetic>"
+            if is_api_error and current_turn:
+                current_turn.has_api_error = True
+                current_turn.ends_with_text = False
+
             for block in content:
                 if not isinstance(block, dict):
                     continue
@@ -524,31 +736,45 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
 
                 if btype == "thinking" and current_turn:
                     text = block.get("thinking", "")
-                    if text:
+                    if isinstance(text, str) and text:
                         current_turn.thinking.append(text)
 
                 elif btype == "text" and current_turn:
-                    current_turn.response_text += block.get("text", "")
+                    block_text = block.get("text", "")
+                    if not isinstance(block_text, str):
+                        continue
+                    current_turn.response_text += block_text
+                    if block_text.strip() and not is_api_error:
+                        current_turn.ends_with_text = True
+                        current_turn.last_text = block_text
+                        current_turn.text_blocks.append(block_text)
 
                 elif btype == "tool_use" and current_turn:
                     tool_name = block.get("name", "unknown")
                     tool_input = block.get("input", {})
                     tool_id = block.get("id", "")
+                    if not isinstance(tool_input, dict):
+                        tool_input = {}
 
                     # Detect Skill tool invocations — set skill_id on the turn
                     # The Skill tool is invoked with {"skill": "skill-name", ...}
                     if tool_name == "Skill" and not current_turn.skill_id:
                         skill_arg = tool_input.get("skill", "")
-                        if skill_arg:
+                        if isinstance(skill_arg, str) and skill_arg:
                             current_turn.skill_id = skill_arg.lower().replace(" ", "-")
 
+                    todo_written, todo_removed = _extract_todo_markers(tool_name, tool_input)
                     action = Action(
                         tool_name=tool_name,
                         input_summary=_extract_input_summary(tool_name, tool_input),
                         files_touched=_extract_files(tool_name, tool_input),
                         timestamp=timestamp,
+                        answered=False,
+                        todo_markers=todo_written,
+                        todo_removed=todo_removed,
                     )
                     current_turn.actions.append(action)
+                    current_turn.ends_with_text = False
                     if tool_id:
                         pending_tools[tool_id] = action
 
@@ -557,6 +783,9 @@ def parse_session(file_path: Path | str, max_lines: int = 0) -> ForensicSession:
         if all_timestamps:
             current_turn.timestamp_end = all_timestamps[-1]
         session.turns.append(current_turn)
+
+    # Tool calls that never got a result (dict order is call order)
+    session.pending_actions = list(pending_tools.values())
 
     # Aggregates
     if all_timestamps:

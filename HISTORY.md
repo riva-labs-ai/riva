@@ -1,5 +1,57 @@
 # Release History
 
+## v0.5.0 (2026-12-02)
+
+Session navigation and handoff for Claude Code. Two new commands answer
+"where was I, what's open, and what do I switch to" from the transcripts
+Riva already reads. Other agents' transcripts are not covered yet.
+
+### New
+
+- **`riva sessions`.** Lists every Claude Code session grouped by project,
+  newest first, with a one-line intent, a status (`live`, `idle`, `done`,
+  `stale`), last activity, turn count, files written and open-loop count.
+  Filters: `--project`, `--since 2d`, `--status`, `--limit`, `--json`.
+  `riva sessions show <ident>` prints the brief for one session; `<ident>`
+  matches a session-id prefix, slug or intent substring, and an ambiguous
+  match lists the candidates. Intent and status are heuristics derived from
+  the transcript; no LLM is involved.
+- **`riva handoff`.** Turns a session into a Markdown brief with fixed
+  sections: Goal, Decisions, Changed, Read but not changed, Open loops,
+  Where it stopped. The brief is deterministic (same transcript, same
+  output). `--latest` picks the most recent session that is not done;
+  `--out PATH`, `--clipboard` and `--inject` choose where it goes. Every
+  brief is also saved under `~/.config/riva/handoffs/`.
+- **`riva handoff --inject`.** Writes the brief into the project's
+  `CLAUDE.md` inside its own marker block, so the next session starts with
+  it. A new handoff replaces the previous one, `riva workspace inject`
+  leaves it alone, and `riva workspace eject` removes it along with the
+  rules block. The file's line endings and content outside the markers are
+  preserved.
+- **Session index cache.** A new `sessions_index` table in
+  `~/.config/riva/riva.db` stores per-session metadata, counts and open-loop
+  lines (never transcript bodies). A session is re-parsed only when its
+  transcript changes; `riva sessions reindex` rebuilds from scratch.
+
+### Changed
+
+- **Forensic parser.** `riva.core.forensic` now records unanswered tool
+  calls, user interruptions, queued prompts and the `is_error` flag on tool
+  results, and tolerates malformed transcript shapes that previously raised.
+  Existing fields and turn numbering are kept; a tool result's own
+  `is_error` flag now takes precedence over the text heuristic when deciding
+  whether a call failed.
+- `riva workspace eject` reports and removes the handoff block as well as
+  the rules block.
+
+### Known limits
+
+- Decisions are found by cue phrase only, so the section is often empty.
+- Files written by subagents or through shell commands are not listed under
+  Changed.
+- Open-loop detection favours precision; a final failed command keeps a
+  session at `idle` rather than `done`.
+
 ## v0.4.1 (2026-09-28)
 
 Visual refresh to RIVA brand board v2, plus the uninstallers that landed
